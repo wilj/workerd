@@ -1,28 +1,19 @@
 {
-  "name": "C++: Workerd",
+  "name": "Workerd (Cyton)",
   "build": {
     "dockerfile": "Dockerfile"
   },
-  "customizations": {
-    // Configure properties specific to VS Code.
-    "vscode": {
-      // Add the IDs of extensions you want installed when the container is created.
-      "extensions": [
-        "BazelBuild.vscode-bazel",
-        "eamodio.gitlens",
-        "streetsidesoftware.code-spell-checker",
-        "llvm-vs-code-extensions.vscode-clangd",
-        "ms-vscode.cpptools",
-        "abronan.capnproto-syntax",
-        "DavidAnson.vscode-markdownlint"
-      ],
-      "settings": {
-        // The Microsoft C/C++ extension has IntelliSense support that is not compatible with the clangd extension.
-        "C_Cpp.intelliSenseEngine": "disabled",
-        "C_Cpp.default.cppStandard": "c++23"
-      }
+  "remoteUser": "node",
+  "hostRequirements": {
+    "cpus": 8,
+    "memory": "16gb",
+    "storage": "64gb"
+  },
+  "features": {
+    "ghcr.io/coder/devcontainer-features/code-server:2": {
+      "auth": "none",
+      "host": "0.0.0.0",
+      "port": "9220"
     }
   }
-  // Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
-  // "remoteUser": "root"
 }

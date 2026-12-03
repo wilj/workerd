@@ -48,9 +48,24 @@ In practice, `workerd` is tested on:
 
 On other platforms, you may have to do tinkering to make things work.
 
+### Building in Cyton
+
+Create a Cyton sandbox for this repository and select a ref containing the Cyton configuration.
+Cyton reads `.devcontainer/devcontainer.json` when provisioning the sandbox. The sandbox needs
+outbound access to any image, package, or Bazel dependency sources not served by Cyton's caches.
+
+Open the sandbox's browser editor at its primary hostname (no port suffix). Cyton handles editor
+sign-in and starts the editor on demand; there is no port to publish. In the editor terminal, from
+the repository root, run:
+
+```sh
+bazel build //src/workerd/server:workerd
+./bazel-bin/src/workerd/server/workerd --version
+```
+
 ### Building `workerd`
 
-To build `workerd`, you need:
+To build `workerd` outside Cyton, you need:
 
 * Bazel
   * If you use [Bazelisk](https://github.com/bazelbuild/bazelisk) (recommended), it will automatically download and use the right version of Bazel for building workerd.
