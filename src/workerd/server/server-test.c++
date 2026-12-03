@@ -4165,6 +4165,106 @@ KJ_TEST("Server: drain incoming HTTP connections") {
   KJ_EXPECT(conn2.isEof());
 }
 
+// Operator requirement, 2026-12-03: SIGTERM must disconnect inbound WebSockets without waiting
+// for a Close handshake, while ordinary in-flight HTTP requests finish normally.
+KJ_TEST("Server: drain disconnects a silent WebSocket but finishes HTTP") {
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2023-08-17",
+    serviceWorkerScript =
+        `addEventListener("fetch", event => {
+        `  if (event.request.headers.get("Upgrade") === "websocket") {
+        `    const pair = new WebSocketPair();
+        `    pair[1].accept();
+        `    event.respondWith(new Response(null, {status: 101, webSocket: pair[0]}));
+        `  } else {
+        `    event.respondWith(new Response("hello"));
+        `  }
+        `})
+  ))"_kj));
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(paf.promise));
+
+  auto socket = test.connect("test-addr");
+  socket.upgradeToWebSocket();
+  auto http = test.connect("test-addr");
+  http.send("GET / HTTP/1.1\nHost: foo\n");
+
+  paf.fulfiller->fulfill();
+  // The peer never sends or acknowledges Close. No virtual time needs to pass.
+  KJ_EXPECT(socket.isEof());
+  KJ_EXPECT(!http.isEof());
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+  KJ_EXPECT(test.connectHangs("test-addr"));
+
+  http.send("\n");
+  http.recv(R"(
+    HTTP/1.1 200 OK
+    Connection: close
+    Content-Length: 5
+    Content-Type: text/plain;charset=UTF-8
+
+    hello)"_blockquote);
+  KJ_EXPECT(http.isEof());
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
+// Operator requirement, 2026-12-03: even sockets with writes already pending must disconnect.
+KJ_TEST("Server: drain after WebSocket sends before returning 101") {
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2023-08-17",
+    serviceWorkerScript =
+        `addEventListener("fetch", event => {
+        `  const pair = new WebSocketPair();
+        `  pair[1].accept();
+        `  pair[1].send("queued before coupling");
+        `  event.respondWith(new Response(null, {status: 101, webSocket: pair[0]}));
+        `})
+  ))"_kj));
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(paf.promise));
+  auto socket = test.connect("test-addr");
+  socket.send("GET / HTTP/1.1\nHost: foo\nUpgrade: websocket\n"
+              "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\n"
+              "Sec-WebSocket-Version: 13\n\n");
+  // Drive the handler and its pumps without reading from the peer. The pipe's byte-count
+  // bookkeeping must remain callable when those pumps unwind on drain.
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+  paf.fulfiller->fulfill();
+  auto eof = socket.getStream().readAllText();
+  KJ_ASSERT(eof.poll(test.ws));
+  eof.wait(test.ws);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
+// Operator requirement, 2026-12-03: drain is sticky for upgrades racing with SIGTERM.
+KJ_TEST("Server: drain disconnects a WebSocket upgraded after drain starts") {
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2023-08-17",
+    serviceWorkerScript =
+        `addEventListener("fetch", event => {
+        `  const pair = new WebSocketPair();
+        `  pair[1].accept();
+        `  event.respondWith(new Response(null, {status: 101, webSocket: pair[0]}));
+        `})
+  ))"_kj));
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(paf.promise));
+  auto socket = test.connect("test-addr");
+  socket.send("GET / HTTP/1.1\nHost: foo\nUpgrade: websocket\n");
+  paf.fulfiller->fulfill();
+  KJ_EXPECT(!socket.isEof());
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+
+  socket.send("Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\n"
+              "Sec-WebSocket-Version: 13\n\n");
+  // The 101 headers may or may not have flushed before cancellation; either way the transport
+  // must close and the service request must unwind safely, without a peer Close handshake.
+  auto eof = socket.getStream().readAllText();
+  KJ_ASSERT(eof.poll(test.ws));
+  eof.wait(test.ws);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
 // =======================================================================================
 // Test alternate service types
 //

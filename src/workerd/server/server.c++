@@ -6549,17 +6549,78 @@ class Server::HttpListener final: public kj::Refcounted {
     kj::Own<JsgifyWebSocketErrors> webSocketErrorHandler;
     ListedHttpServer listedHttp;
 
+    class DrainingWebSocket final: public kj::WebSocket {
+     public:
+      DrainingWebSocket(kj::Own<kj::WebSocket> inner, ReleasingCanceler& canceler)
+          : inner(kj::mv(inner)),
+            canceler(canceler) {}
+
+      kj::Promise<void> send(kj::ArrayPtr<const kj::byte> message) override {
+        return wrap([&]() { return inner->send(message); });
+      }
+      kj::Promise<void> send(kj::ArrayPtr<const char> message) override {
+        return wrap([&]() { return inner->send(message); });
+      }
+      kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+        return wrap([&]() { return inner->close(code, reason); });
+      }
+      void disconnect() override {
+        inner->disconnect();
+      }
+      void abort() override {
+        inner->abort();
+      }
+      kj::Promise<void> whenAborted() override {
+        return wrap([&]() { return inner->whenAborted(); });
+      }
+      kj::Promise<Message> receive(size_t maxSize = SUGGESTED_MAX_MESSAGE_SIZE) override {
+        return wrap([&]() { return inner->receive(maxSize); });
+      }
+      kj::Promise<void> pumpTo(kj::WebSocket& other) override {
+        return wrap([&]() { return inner->pumpTo(other); });
+      }
+      kj::Maybe<kj::Promise<void>> tryPumpFrom(kj::WebSocket& other) override {
+        return wrap([&]() { return other.pumpTo(*inner); });
+      }
+      uint64_t sentByteCount() override {
+        return inner->sentByteCount();
+      }
+      uint64_t receivedByteCount() override {
+        return inner->receivedByteCount();
+      }
+      kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext ctx) override {
+        return inner->getPreferredExtensions(ctx);
+      }
+
+     private:
+      // Keep the inner socket alive until the request's existing ownership unwinds. In
+      // particular, KJ pipe pumps query byte counts from deferred destructors during cancellation.
+      kj::Own<kj::WebSocket> inner;
+      ReleasingCanceler& canceler;
+
+      template <typename Func>
+      auto wrap(Func fn) -> decltype(fn()) {
+        canceler.throwIfCanceled();
+        return canceler.wrap(fn());
+      }
+    };
+
     class ResponseWrapper final: public kj::HttpService::Response {
      public:
-      ResponseWrapper(kj::HttpService::Response& inner, HttpRewriter& rewriter)
+      ResponseWrapper(kj::HttpService::Response& inner,
+          HttpRewriter& rewriter, ReleasingCanceler& webSocketCanceler)
           : inner(inner),
-            rewriter(rewriter) {}
+            rewriter(rewriter),
+            webSocketCanceler(webSocketCanceler) {}
 
       kj::Own<kj::AsyncOutputStream> send(uint statusCode,
           kj::StringPtr statusText,
           const kj::HttpHeaders& headers,
           kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
         TRACE_EVENT("workerd", "ResponseWrapper::send()");
+        if (!rewriter.needsRewriteResponse()) {
+          return inner.send(statusCode, statusText, headers, expectedBodySize);
+        }
         auto rewrite = headers.cloneShallow();
         rewriter.rewriteResponse(rewrite);
         return inner.send(statusCode, statusText, rewrite, expectedBodySize);
@@ -6567,14 +6628,23 @@ class Server::HttpListener final: public kj::Refcounted {
 
       kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
         TRACE_EVENT("workerd", "ResponseWrapper::acceptWebSocket()");
-        auto rewrite = headers.cloneShallow();
-        rewriter.rewriteResponse(rewrite);
-        return inner.acceptWebSocket(rewrite);
+        kj::Own<kj::WebSocket> socket;
+        if (rewriter.needsRewriteResponse()) {
+          auto rewrite = headers.cloneShallow();
+          rewriter.rewriteResponse(rewrite);
+          socket = inner.acceptWebSocket(rewrite);
+        } else {
+          socket = inner.acceptWebSocket(headers);
+        }
+        // Cancel socket I/O, not the service request: ordinary HTTP and request cleanup retain
+        // their normal lifetimes. In particular, don't wait for a peer's Close handshake.
+        return kj::heap<DrainingWebSocket>(kj::mv(socket), webSocketCanceler);
       }
 
      private:
       kj::HttpService::Response& inner;
       HttpRewriter& rewriter;
+      ReleasingCanceler& webSocketCanceler;
     };
 
     // ---------------------------------------------------------------------------
@@ -6589,11 +6659,7 @@ class Server::HttpListener final: public kj::Refcounted {
       IoChannelFactory::SubrequestMetadata metadata;
       metadata.cfBlobJson = mapCopyString(cfBlobJson);
 
-      Response* wrappedResponse = &response;
-      kj::Own<ResponseWrapper> ownResponse;
-      if (parent.rewriter->needsRewriteResponse()) {
-        wrappedResponse = ownResponse = kj::heap<ResponseWrapper>(response, *parent.rewriter);
-      }
+      ResponseWrapper wrappedResponse(response, *parent.rewriter, parent.owner.webSocketCanceler);
 
       if (parent.rewriter->needsRewriteRequest() || cfBlobJson != kj::none) {
         auto rewrite = KJ_UNWRAP_OR(parent.rewriter->rewriteIncomingRequest(
@@ -6601,10 +6667,10 @@ class Server::HttpListener final: public kj::Refcounted {
             { co_return co_await response.sendError(400, "Bad Request", parent.headerTable); });
         auto worker = parent.service->startRequest(kj::mv(metadata));
         co_return co_await worker->request(
-            method, url, *rewrite.headers, requestBody, *wrappedResponse);
+            method, url, *rewrite.headers, requestBody, wrappedResponse);
       } else {
         auto worker = parent.service->startRequest(kj::mv(metadata));
-        co_return co_await worker->request(method, url, headers, requestBody, *wrappedResponse);
+        co_return co_await worker->request(method, url, headers, requestBody, wrappedResponse);
       }
     }
 
@@ -6866,6 +6932,10 @@ kj::Promise<void> Server::handleDrain(kj::Promise<void> drainWhen) {
     // doc comment, we instead add the promise to `tasks` to be safe.
     tasks.add(httpServer.httpServer.drain());
   }
+
+  // WebSockets otherwise count as in-flight HTTP requests indefinitely. Terminate only their
+  // I/O, including both directions of a proxy pump, without canceling HTTP service requests.
+  webSocketCanceler.cancel(KJ_EXCEPTION(DISCONNECTED, "Server is shutting down"));
 }
 
 kj::Promise<void> Server::run(

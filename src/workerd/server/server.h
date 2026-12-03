@@ -10,6 +10,7 @@
 #include <workerd/api/pyodide/pyodide.h>
 #include <workerd/io/worker.h>
 #include <workerd/server/workerd.capnp.h>
+#include <workerd/util/canceler.h>
 
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -177,6 +178,10 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   kj::Maybe<kj::Own<InspectorServiceIsolateRegistrar>> inspectorIsolateRegistrar;
   kj::Maybe<kj::Own<kj::FdOutputStream>> controlOverride;
   kj::Maybe<kj::String> debugPortOverride;
+
+  // Outlives services and connection tasks, which borrow it for accepted WebSockets.
+  // Cancellation is sticky so upgrades finishing after drain begins are disconnected too.
+  ReleasingCanceler webSocketCanceler;
 
   struct GlobalContext;
   // General context needed to construct workers. Initialized early in run().
