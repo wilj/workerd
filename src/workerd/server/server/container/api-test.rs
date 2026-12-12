@@ -142,6 +142,27 @@ fn create_request_encodes_structured_mounts_with_no_copy() {
 }
 
 #[test]
+fn create_request_encodes_read_only_trust_mount() {
+    let request = create_request(HostConfig {
+        mounts: Some(vec![Mount {
+            kind: "volume".to_owned(),
+            source: "workerd-test-proxy-certs".to_owned(),
+            target: "/etc/cloudflare/certs".to_owned(),
+            read_only: true,
+            volume_options: None,
+        }]),
+        ..HostConfig::default()
+    });
+    let json = serde_json::to_value(&request).unwrap();
+    let mount = &json["HostConfig"]["Mounts"][0];
+    assert_eq!(mount["Type"], "volume");
+    assert_eq!(mount["Source"], "workerd-test-proxy-certs");
+    assert_eq!(mount["Target"], "/etc/cloudflare/certs");
+    assert_eq!(mount["ReadOnly"], true);
+    assert!(mount.get("VolumeOptions").is_none());
+}
+
+#[test]
 fn create_request_encodes_entrypoint_as_array() {
     let request = ContainerCreateRequest {
         image: Some("test-image".to_owned()),

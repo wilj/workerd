@@ -11,7 +11,6 @@
 //!   container's connections to.
 //! - `docker`: HTTP requests to the Docker Engine API and to the egress sidecar, with hyper.
 //! - `api`: the JSON bodies of those requests.
-//! - `tar`: the one-file archive the API takes a file for a container as.
 
 pub mod api;
 pub mod client;
@@ -21,4 +20,3 @@ pub mod exec;
 pub mod handle;
 pub mod port;
 pub mod registry;
-pub mod tar;

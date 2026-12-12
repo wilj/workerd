@@ -3340,13 +3340,12 @@ class FakeDocker {
                 R"([{"HostIp":"0.0.0.0","HostPort":")", sidecarListener->getPort(), R"("}]}}})"));
   }
 
-  // The sidecar's egress config, `pattern` its body, then the sidecar's CA certificate.
+  // The sidecar's egress config, `pattern` its body.
   void sidecarConfigured(kj::StringPtr pattern = FULL_EGRESS_CONFIG, kj::SourceLocation loc = {}) {
     auto config = receiveSidecar("PUT /egress HTTP/1.1", loc);
     config.expectBody(pattern, loc);
     config.respond("200 OK");
     egressConfigs.add(kj::mv(config.body));
-    receiveSidecar("GET /ca HTTP/1.1", loc).respond("200 OK", "CERT");
   }
 
   // The egress config every start() pushes.
@@ -3568,6 +3567,27 @@ KJ_TEST(
   t.docker.expectNoRequest();
 }
 
+KJ_TEST("Server: a container trusts its sidecar's CAs through a volume they share") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.start();
+  // The sidecar keeps the CAs it intercepts TLS with in a volume of its own, which the container
+  // mounts read-only where an image trusts them from. Nothing copies a certificate in.
+  KJ_EXPECT(t.docker.sidecarCreate.contains(
+                R"("--tls-trust-file","/cloudflare-certs/cloudflare-containers-ca.crt")"),
+      t.docker.sidecarCreate);
+  KJ_EXPECT(t.docker.sidecarCreate.contains(kj::str(R"("Mounts":[{"Type":"volume","Source":")",
+                t.docker.name, R"(-proxy-certs","Target":"/cloudflare-certs","ReadOnly":false}])")),
+      t.docker.sidecarCreate);
+  KJ_EXPECT(
+      t.docker.containerCreate.contains(kj::str(R"({"Type":"volume","Source":")", t.docker.name,
+          R"(-proxy-certs","Target":"/etc/cloudflare/certs","ReadOnly":true})")),
+      t.docker.containerCreate);
+  t.docker.monitored().respond("200 OK", R"({"StatusCode":0})");
+  t.expectResult("ok ok undefined");
+  t.docker.expectNoRequest();
+}
+
 KJ_TEST("Server: a container Docker restarts is running, and gets its sidecar back") {
   FakeDockerTest t("running");
   t.docker.actorStarts("restarting");
@@ -3688,6 +3708,8 @@ KJ_TEST("Server: a stopped actor's container is removed, then its sidecar") {
   t.docker.containerRemoved();
   t.docker.receive("DELETE /containers/{name}-proxy\\?force=true HTTP/1.1")
       .respond("404 Not Found");
+  // Then the volume the two shared the sidecar's CAs through.
+  t.docker.receive("DELETE /volumes/{name}-proxy-certs HTTP/1.1").respond("204 No Content");
   t.docker.expectNoRequest();
 }
 

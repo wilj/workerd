@@ -52,7 +52,6 @@ use super::docker::MAX_JSON_RESPONSE_SIZE;
 use super::egress;
 use super::egress::Egress;
 use super::egress::Protocol;
-use super::tar::tar_with_file;
 use crate::Error;
 use crate::Result;
 use crate::bridge::ffi;
@@ -94,8 +93,14 @@ const DEFAULT_ENV: [&str; 6] = [
      xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
 ];
 
-const CLOUDFLARE_CA_DIR: &str = "/etc";
-const CLOUDFLARE_CA_FILENAME: &str = "cloudflare/certs/cloudflare-containers-ca.crt";
+/// The CAs the sidecar intercepts TLS with are kept in a volume of their own
+/// (`<name>-proxy-certs`), written by the sidecar and mounted read-only into the container where a
+/// container image trusts them from. The sidecar replaces its CA before it ends and rewrites the
+/// file each time, so the container sees what the sidecar trusts now, including a container
+/// started beside a sidecar that was kept warm.
+const SIDECAR_TRUST_DIR: &str = "/cloudflare-certs";
+const CONTAINER_TRUST_DIR: &str = "/etc/cloudflare/certs";
+const TRUST_FILENAME: &str = "cloudflare-containers-ca.crt";
 
 /// Docker's polling of an exec's state: how often, and how many times before giving up.
 pub const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -522,6 +527,8 @@ pub struct ContainerClient {
     /// URI-encoded, as every endpoint takes it.
     pub(super) name: String,
     sidecar_name: String,
+    /// The volume the sidecar keeps its trusted CAs in, mounted read-only into the container.
+    trust_volume_name: String,
     image: Option<String>,
     egress_interceptor_image: String,
     session_id: Option<String>,
@@ -534,11 +541,9 @@ pub struct ContainerClient {
     started: Cell<bool>,
     sidecar_started: Cell<bool>,
     listener_started: Cell<bool>,
-    ca_cert_injected: Cell<bool>,
     /// In the order they were set.
     labels: RefCell<Vec<(String, String)>>,
     snapshot_clones: RefCell<Vec<String>>,
-    ca_cert: RefCell<Option<String>>,
     listener: RefCell<Option<egress::Listener>>,
     egress_port: Cell<u16>,
     /// The sidecar's ingress port, published on the host.
@@ -571,6 +576,7 @@ impl ContainerClient {
             docker,
             name: encode_uri_component(&config.id),
             sidecar_name: encode_uri_component(&format!("{}-proxy", config.id)),
+            trust_volume_name: encode_uri_component(&format!("{}-proxy-certs", config.id)),
             id: config.id,
             image: config.image,
             egress_interceptor_image: config.egress_interceptor_image,
@@ -582,10 +588,8 @@ impl ContainerClient {
             started: Cell::new(false),
             sidecar_started: Cell::new(false),
             listener_started: Cell::new(false),
-            ca_cert_injected: Cell::new(false),
             labels: RefCell::default(),
             snapshot_clones: RefCell::default(),
-            ca_cert: RefCell::default(),
             listener: RefCell::default(),
             egress_port: Cell::new(0),
             ingress_port: Cell::new(None),
@@ -623,9 +627,9 @@ impl ContainerClient {
         drop(self.turns.lock().await);
     }
 
-    /// Stops the egress listener and removes the container, its clone volumes and its sidecar,
-    /// in that order, in the background; the registry keeps the cleanup for the client after
-    /// this one to wait for. Once.
+    /// Stops the egress listener and removes the container, its clone volumes, its sidecar and
+    /// the sidecar's trust volume, in that order, in the background; the registry keeps the
+    /// cleanup for the client after this one to wait for. Once.
     pub fn shutdown(&self) {
         if self.shutdown_started.replace(true) {
             return;
@@ -634,11 +638,14 @@ impl ContainerClient {
         let docker = self.docker.clone();
         let name = self.name.clone();
         let sidecar_name = self.sidecar_name.clone();
+        let trust_volume_name = self.trust_volume_name.clone();
         let volumes = self.snapshot_clones.take();
         let cleanup = async move {
             let _ = remove_container(&docker, &name).await;
             delete_volumes(&docker, volumes).await;
             let _ = remove_container(&docker, &sidecar_name).await;
+            // Both containers that mount it are gone.
+            delete_volumes(&docker, vec![trust_volume_name]).await;
         }
         .boxed_local();
         let cleanup = self.factory.containers().cleanup_started(&self.id, cleanup);
@@ -802,65 +809,6 @@ impl ContainerClient {
         Ok(())
     }
 
-    async fn read_ca_cert(&self) -> Result<()> {
-        let Some(port) = self.ingress_port.get() else {
-            kj::fail_require!("Cannot read CA cert: sidecar ingress port not known");
-        };
-        let response = self.sidecar(port).get("/ca").await?;
-        if response.status != 200 {
-            return Err(js_error(format_args!(
-                "Failed to read CA cert from sidecar: {} {}",
-                response.status,
-                response.text()
-            )));
-        }
-        *self.ca_cert.borrow_mut() = Some(response.text());
-        Ok(())
-    }
-
-    async fn write_file_to_container(
-        &self,
-        dir: &str,
-        filename: &str,
-        content: &[u8],
-    ) -> Result<()> {
-        let tar = tar_with_file(filename, content)?;
-        let endpoint = format!(
-            "/containers/{}/archive?path={}",
-            self.name,
-            encode_uri_component(dir)
-        );
-        let response = self
-            .docker
-            .send(Method::PUT, &endpoint, Some(Body::tar(tar)), usize::MAX)
-            .await?;
-        if response.status != 200 {
-            return Err(js_error(format_args!(
-                "Failed to write file {dir}/{filename} to container [{}] {}",
-                response.status,
-                response.text()
-            )));
-        }
-        Ok(())
-    }
-
-    async fn inject_ca_cert(&self) -> Result<()> {
-        if self.ca_cert_injected.replace(true) {
-            return Ok(());
-        }
-        let mut reset = Defer::new(|| self.ca_cert_injected.set(false));
-        if self.ca_cert.borrow().is_none() {
-            self.read_ca_cert().await?;
-        }
-        let Some(cert) = self.ca_cert.borrow().clone() else {
-            kj::fail_require!("CA cert not read from sidecar yet");
-        };
-        self.write_file_to_container(CLOUDFLARE_CA_DIR, CLOUDFLARE_CA_FILENAME, cert.as_bytes())
-            .await?;
-        reset.disarm();
-        Ok(())
-    }
-
     fn with_session_label(&self, request: &mut api::ContainerCreateRequest) {
         if let Some(session) = &self.session_id {
             request.labels = Some([(SESSION_LABEL.to_owned(), session.clone())].into());
@@ -940,20 +888,25 @@ impl ContainerClient {
             pid_mode: (!params.pid_namespace).then(|| "host".to_owned()),
             ..api::HostConfig::default()
         };
-        if !mounts.is_empty() {
-            host_config.mounts = Some(
-                mounts
-                    .iter()
-                    .map(|mount| api::Mount {
-                        kind: "volume".to_owned(),
-                        source: mount.clone_volume.clone(),
-                        target: mount.restore_path.clone(),
-                        read_only: false,
-                        volume_options: Some(api::VolumeOptions { no_copy: true }),
-                    })
-                    .collect(),
-            );
-        }
+        host_config.mounts = Some(
+            mounts
+                .iter()
+                .map(|mount| api::Mount {
+                    kind: "volume".to_owned(),
+                    source: mount.clone_volume.clone(),
+                    target: mount.restore_path.clone(),
+                    read_only: false,
+                    volume_options: Some(api::VolumeOptions { no_copy: true }),
+                })
+                .chain(std::iter::once(api::Mount {
+                    kind: "volume".to_owned(),
+                    source: self.trust_volume_name.clone(),
+                    target: CONTAINER_TRUST_DIR.to_owned(),
+                    read_only: true,
+                    volume_options: None,
+                }))
+                .collect(),
+        );
         if !self.privileges.is_empty() {
             let devices: Vec<String> = self
                 .privileges
@@ -1069,6 +1022,8 @@ impl ContainerClient {
             subnet.to_owned(),
             "--dns-enabled".to_owned(),
             "--tls-intercept".to_owned(),
+            "--tls-trust-file".to_owned(),
+            format!("{SIDECAR_TRUST_DIR}/{TRUST_FILENAME}"),
         ];
         if !ipv6 {
             cmd.push("--disable-ipv6".to_owned());
@@ -1089,6 +1044,13 @@ impl ContainerClient {
                 extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_owned()]),
                 // iptables and TPROXY.
                 cap_add: Some(vec!["NET_ADMIN".to_owned()]),
+                mounts: Some(vec![api::Mount {
+                    kind: "volume".to_owned(),
+                    source: self.trust_volume_name.clone(),
+                    target: SIDECAR_TRUST_DIR.to_owned(),
+                    read_only: false,
+                    volume_options: None,
+                }]),
                 ..api::HostConfig::default()
             }),
             ..api::ContainerCreateRequest::default()
@@ -1427,7 +1389,6 @@ impl ContainerClient {
             }
         }
 
-        self.read_ca_cert().await?;
         reset.disarm();
         Ok(())
     }
@@ -1462,7 +1423,6 @@ impl ContainerClient {
             self.ingress_port.set(Some(port));
             self.ensure_egress_listener().await?;
             self.update_sidecar_egress_port(port).await?;
-            self.read_ca_cert().await?;
         }
         Ok(running)
     }
@@ -1568,12 +1528,7 @@ impl ContainerClient {
             self.update_sidecar_egress_config(port).await?;
         }
 
-        self.ca_cert_injected.set(false);
         self.create_container(image, &params, &mounts).await?;
-        let has_https = self.egress.mappings.borrow().has_https();
-        if has_https {
-            self.inject_ca_cert().await?;
-        }
         self.start_container().await?;
         self.started.set(true);
         Ok(())
@@ -1664,12 +1619,10 @@ impl ContainerClient {
         let port = port.unwrap_or(default_port);
 
         self.ensure_egress_listener().await?;
-        if self.started.get() {
-            match protocol {
-                // The sidecar is made only for a running container.
-                Protocol::Http | Protocol::Tcp => self.ensure_sidecar().await?,
-                Protocol::Https => self.inject_ca_cert().await?,
-            }
+        // The sidecar is made only for a running container. An HTTPS mapping needs nothing more:
+        // the container already trusts the sidecar's CA through the trust volume.
+        if self.started.get() && matches!(protocol, Protocol::Http | Protocol::Tcp) {
+            self.ensure_sidecar().await?;
         }
 
         let channel = ffi::factory_decode_egress_token(self.factory.raw(), token)?;
