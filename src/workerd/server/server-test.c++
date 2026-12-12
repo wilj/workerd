@@ -3561,6 +3561,8 @@ KJ_TEST(
   KJ_EXPECT(t.docker.containerCreate.contains(
                 kj::str(R"("NetworkMode":"container:)", t.docker.name, R"(-proxy")")),
       t.docker.containerCreate);
+  // The sidecar, and the container in its network, use the DNS Docker gives them.
+  KJ_EXPECT(!t.docker.sidecarCreate.contains(R"("Dns")"), t.docker.sidecarCreate);
   t.docker.monitored().respond("200 OK", R"({"StatusCode":3})");
   t.expectResult("ok Error: Container exited with unexpected exit code: 3");
   t.docker.expectNoRequest();

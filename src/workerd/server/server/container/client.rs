@@ -63,7 +63,6 @@ use crate::config::Factory;
 
 /// The port the sidecar's ingress listens on inside its namespace, published on the host.
 pub const SIDECAR_INGRESS_PORT: u16 = 39001;
-const SIDECAR_DNS_SERVERS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 
 pub const SNAPSHOT_VOLUME_PREFIX: &str = "workerd-snap-";
 const SNAPSHOT_CLONE_VOLUME_PREFIX: &str = "workerd-snap-clone-";
@@ -1087,7 +1086,6 @@ impl ContainerClient {
             host_config: Some(api::HostConfig {
                 publish_all_ports: true,
                 network_mode: Some("bridge".to_owned()),
-                dns: Some(SIDECAR_DNS_SERVERS.iter().map(|&s| s.to_owned()).collect()),
                 extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_owned()]),
                 // iptables and TPROXY.
                 cap_add: Some(vec!["NET_ADMIN".to_owned()]),
