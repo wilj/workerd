@@ -62,6 +62,8 @@ use crate::config::Factory;
 
 /// The port the sidecar's ingress listens on inside its namespace, published on the host.
 pub const SIDECAR_INGRESS_PORT: u16 = 39001;
+/// The version of the sidecar's `PUT /egress` exchange this client speaks.
+const SIDECAR_EGRESS_PROTOCOL_VERSION: u16 = 1;
 
 pub const SNAPSHOT_VOLUME_PREFIX: &str = "workerd-snap-";
 const SNAPSHOT_CLONE_VOLUME_PREFIX: &str = "workerd-snap-clone-";
@@ -523,6 +525,13 @@ struct InspectResponse {
     image: String,
 }
 
+struct SidecarInspectResponse {
+    /// The sidecar's ingress port, published on the host.
+    ingress_port: u16,
+    /// The image the sidecar was created from, as it was named.
+    image: String,
+}
+
 struct RestoreMount {
     restore_path: String,
     source_volume: String,
@@ -692,8 +701,8 @@ impl ContainerClient {
         Ok(Some(InspectResponse { running, image }))
     }
 
-    /// The sidecar's published ingress port, if it is running.
-    async fn inspect_sidecar(&self) -> Result<Option<u16>> {
+    /// The sidecar's published ingress port and its image, if it is running.
+    async fn inspect_sidecar(&self) -> Result<Option<SidecarInspectResponse>> {
         let response = self
             .docker
             .get(&format!("/containers/{}/json", self.sidecar_name))
@@ -721,10 +730,16 @@ impl ContainerClient {
             Some(value) => published_host_port(&value)?,
             None => None,
         };
-        match port {
-            Some(port) => Ok(Some(port)),
-            None => kj::fail_require!("running sidecar missing ingress host port"),
-        }
+        let Some(ingress_port) = port else {
+            kj::fail_require!("running sidecar missing ingress host port");
+        };
+        let Some(image) = root.config.and_then(|config| config.image) else {
+            kj::fail_require!("running sidecar missing its configured image");
+        };
+        Ok(Some(SidecarInspectResponse {
+            ingress_port,
+            image,
+        }))
     }
 
     /// The bridge network's first IPv4 IPAM gateway and subnet.
@@ -763,55 +778,47 @@ impl ContainerClient {
         self.docker.at(format!("127.0.0.1:{port}"))
     }
 
-    async fn update_sidecar_egress(
-        &self,
-        ingress_port: u16,
-        config: &api::EgressConfig,
-    ) -> Result<String> {
-        let body = serde_json::to_string(config).map_err(|e| kj::failed!("{e}"))?;
+    async fn update_sidecar_egress_config(&self, ingress_port: u16) -> Result<()> {
+        let config = {
+            let mappings = self.egress.mappings.borrow();
+            api::EgressConfig {
+                port: self.egress_port.get(),
+                dns: Some(api::EgressDns {
+                    allow_hostnames: mappings.dns_allow_hostnames(),
+                }),
+                internet: self
+                    .egress
+                    .internet
+                    .get()
+                    .map(|enabled| api::EgressInternet {
+                        enabled: Some(enabled),
+                    }),
+                // Only registered HTTP and HTTPS ports need a client preface. Raw TCP must be
+                // connected at once, so that a server-first protocol can deliver its greeting.
+                inspection: Some(api::EgressInspection {
+                    http_ports: mappings.ports(Protocol::Http),
+                    https_ports: mappings.ports(Protocol::Https),
+                }),
+                protocol_version: Some(SIDECAR_EGRESS_PROTOCOL_VERSION),
+            }
+        };
+        let body = serde_json::to_string(&config).map_err(|e| kj::failed!("{e}"))?;
         let response = self
             .sidecar(ingress_port)
             .json(Method::PUT, "/egress", Some(body))
             .await?;
-        if (200..300).contains(&response.status) {
-            return Ok(String::new());
-        }
-        Ok(format!("{} {}", response.status, response.text()))
-    }
-
-    async fn update_sidecar_egress_port(&self, ingress_port: u16) -> Result<()> {
-        let config = api::EgressConfig {
-            port: self.egress_port.get(),
-            ..api::EgressConfig::default()
-        };
-        let failure = self.update_sidecar_egress(ingress_port, &config).await?;
-        if !failure.is_empty() {
+        if response.status != 200 {
             return Err(js_error(format_args!(
-                "Updating sidecar egress port failed with: {failure}"
+                "Container proxy egress protocol negotiation failed with: {} {}",
+                response.status,
+                response.text()
             )));
         }
-        Ok(())
-    }
-
-    async fn update_sidecar_egress_config(&self, ingress_port: u16) -> Result<()> {
-        let config = api::EgressConfig {
-            port: self.egress_port.get(),
-            dns: Some(api::EgressDns {
-                allow_hostnames: self.egress.mappings.borrow().dns_allow_hostnames(),
-            }),
-            internet: self
-                .egress
-                .internet
-                .get()
-                .map(|enabled| api::EgressInternet {
-                    enabled: Some(enabled),
-                }),
-        };
-        let failure = self.update_sidecar_egress(ingress_port, &config).await?;
-        if !failure.is_empty() {
-            return Err(js_error(format_args!(
-                "Updating sidecar egress config failed with: {failure}"
-            )));
+        let acknowledgement: api::EgressAcknowledgement = response.json()?;
+        if acknowledgement.protocol_version != SIDECAR_EGRESS_PROTOCOL_VERSION {
+            return Err(js_error(
+                "The container proxy does not support the runtime's egress protocol",
+            ));
         }
         Ok(())
     }
@@ -1376,9 +1383,10 @@ impl ContainerClient {
         let ipam = self.bridge_ipam().await?;
         self.create_sidecar(&ipam.subnet).await?;
         self.start_sidecar().await?;
-        let Some(port) = self.inspect_sidecar().await? else {
+        let Some(sidecar) = self.inspect_sidecar().await? else {
             kj::fail_require!("started sidecar not running");
         };
+        let port = sidecar.ingress_port;
         self.ingress_port.set(Some(port));
 
         // The sidecar's HTTP server is ready once it takes the egress config.
@@ -1421,15 +1429,25 @@ impl ContainerClient {
         if running {
             // A container that outlived workerd keeps its sidecar: recover its ingress port and
             // point it at this listener.
-            let Some(port) = self.inspect_sidecar().await? else {
+            let Some(sidecar) = self.inspect_sidecar().await? else {
                 kj::fail_require!(
                     "Recovered running container without a running networking sidecar"
                 );
             };
+            if sidecar.image != self.egress_interceptor_image {
+                // The sidecar owns the shared network namespace, so its image cannot be replaced
+                // underneath a running application. The pair is made again on the next start().
+                self.destroy_container().await?;
+                remove_container(&self.docker, &self.sidecar_name).await?;
+                self.started.set(false);
+                self.labels.borrow_mut().clear();
+                return Ok(false);
+            }
             self.sidecar_started.set(true);
-            self.ingress_port.set(Some(port));
+            self.ingress_port.set(Some(sidecar.ingress_port));
             self.ensure_egress_listener().await?;
-            self.update_sidecar_egress_port(port).await?;
+            self.update_sidecar_egress_config(sidecar.ingress_port)
+                .await?;
         }
         Ok(running)
     }

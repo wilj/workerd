@@ -230,6 +230,19 @@ fn upsert_replaces_the_same_mapping() {
 }
 
 #[test]
+fn ports_by_protocol() {
+    let mut mappings = Mappings::default();
+    assert!(mappings.ports(Protocol::Http).is_empty());
+    mappings.upsert(hostname("a.test"), 80, Protocol::Http, ());
+    mappings.upsert(cidr("10.0.0.0/8"), 0, Protocol::Http, ());
+    mappings.upsert(hostname("a.test"), 443, Protocol::Https, ());
+    mappings.upsert(cidr("10.0.0.0/8"), 5432, Protocol::Tcp, ());
+    assert_eq!(mappings.ports(Protocol::Http), [80, 0]);
+    assert_eq!(mappings.ports(Protocol::Https), [443]);
+    assert_eq!(mappings.ports(Protocol::Tcp), [5432]);
+}
+
+#[test]
 fn dns_allow_hostnames() {
     let mut mappings = Mappings::default();
     assert!(mappings.dns_allow_hostnames().is_empty());

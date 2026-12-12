@@ -283,6 +283,8 @@ fn egress_config() {
             allow_hostnames: vec![],
         }),
         internet: Some(EgressInternet { enabled: None }),
+        inspection: None,
+        protocol_version: None,
     };
     assert_eq!(
         serde_json::to_string(&config).unwrap(),
@@ -293,6 +295,41 @@ fn egress_config() {
         ..EgressConfig::default()
     };
     assert_eq!(serde_json::to_string(&port_only).unwrap(), r#"{"port":1}"#);
+}
+
+#[test]
+fn versioned_egress_config_keeps_empty_inspection_lists() {
+    let config = EgressConfig {
+        port: 9000,
+        inspection: Some(EgressInspection::default()),
+        protocol_version: Some(1),
+        ..EgressConfig::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&config).unwrap(),
+        r#"{"port":9000,"inspection":{"httpPorts":[],"httpsPorts":[]},"protocolVersion":1}"#
+    );
+    let config = EgressConfig {
+        port: 9000,
+        inspection: Some(EgressInspection {
+            http_ports: vec![80, 0],
+            https_ports: vec![443],
+        }),
+        protocol_version: Some(1),
+        ..EgressConfig::default()
+    };
+    let json = serde_json::to_value(&config).unwrap();
+    assert_eq!(json["inspection"]["httpPorts"], serde_json::json!([80, 0]));
+    assert_eq!(json["inspection"]["httpsPorts"], serde_json::json!([443]));
+}
+
+#[test]
+fn egress_acknowledgement() {
+    let ack: EgressAcknowledgement = serde_json::from_str(r#"{"protocolVersion": 1}"#).unwrap();
+    assert_eq!(ack.protocol_version, 1);
+    // A sidecar that does not know the exchange answers without a version.
+    let ack: EgressAcknowledgement = serde_json::from_str("{}").unwrap();
+    assert_eq!(ack.protocol_version, 0);
 }
 
 #[test]

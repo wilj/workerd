@@ -390,6 +390,32 @@ pub struct EgressConfig {
     pub dns: Option<EgressDns>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internet: Option<EgressInternet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<EgressInspection>,
+    /// The version of this exchange the runtime speaks; the sidecar answers with the version it
+    /// took the config as ([`EgressAcknowledgement`]).
+    #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u16>,
+}
+
+/// The ports whose connections the sidecar inspects before it sends them on.
+///
+/// The sidecar reads a client preface (an HTTP request, a TLS `ClientHello`) on these ports only.
+/// Every other connection is sent on at once, so that a server-first protocol gets its greeting
+/// through. A zero is every port.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressInspection {
+    pub http_ports: Vec<u16>,
+    pub https_ports: Vec<u16>,
+}
+
+/// The sidecar's answer to `PUT /egress`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressAcknowledgement {
+    #[serde(default)]
+    pub protocol_version: u16,
 }
 
 #[derive(Debug, Default, Serialize)]

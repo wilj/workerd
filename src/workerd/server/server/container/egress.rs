@@ -130,6 +130,17 @@ impl<C: Clone> Mappings<C> {
         self.0.iter().any(|m| m.protocol == Protocol::Https)
     }
 
+    /// The ports of the mappings of `protocol`, in the order the mappings were installed; zero for
+    /// a mapping of every port.
+    #[must_use]
+    pub fn ports(&self, protocol: Protocol) -> Vec<u16> {
+        self.0
+            .iter()
+            .filter(|m| m.protocol == protocol)
+            .map(|m| m.port)
+            .collect()
+    }
+
     /// The hostnames the sidecar's DNS resolves for the container: every hostname glob of a
     /// mapping, once each, and `*` once a mapping by IP range comes up (the destination of such
     /// a mapping can have any name).

@@ -3329,31 +3329,29 @@ class FakeDocker {
     create.respond("201 Created", R"({"Id":"sidecar"})");
     sidecarCreate = kj::mv(create.body);
     receive("POST /containers/{name}-proxy/start HTTP/1.1", loc).respond("204 No Content");
-    sidecarInspected(loc);
+    sidecarInspected("interceptor"_kj, loc);
   }
 
-  // The sidecar's inspection, which finds it running.
-  void sidecarInspected(kj::SourceLocation loc = {}) {
+  // The sidecar's inspection, which finds it running, made from `image`.
+  void sidecarInspected(kj::StringPtr image = "interceptor"_kj, kj::SourceLocation loc = {}) {
     receive("GET /containers/{name}-proxy/json HTTP/1.1", loc)
         .respond("200 OK",
-            kj::str(R"({"State":{"Status":"running"},"NetworkSettings":{"Ports":{"39001/tcp":)",
+            kj::str(R"({"State":{"Status":"running"},"Config":{"Image":")", image,
+                R"("},"NetworkSettings":{"Ports":{"39001/tcp":)",
                 R"([{"HostIp":"0.0.0.0","HostPort":")", sidecarListener->getPort(), R"("}]}}})"));
   }
 
-  // The sidecar's egress config, `pattern` its body.
+  // The sidecar's egress config, `pattern` its body, which the sidecar acknowledges.
   void sidecarConfigured(kj::StringPtr pattern = FULL_EGRESS_CONFIG, kj::SourceLocation loc = {}) {
     auto config = receiveSidecar("PUT /egress HTTP/1.1", loc);
     config.expectBody(pattern, loc);
-    config.respond("200 OK");
+    config.respond("200 OK", EGRESS_ACKNOWLEDGEMENT);
     egressConfigs.add(kj::mv(config.body));
   }
 
   // The egress config every start() pushes.
   void egressConfigUpdated(kj::SourceLocation loc = {}) {
-    auto config = receiveSidecar("PUT /egress HTTP/1.1", loc);
-    config.expectBody(FULL_EGRESS_CONFIG, loc);
-    config.respond("200 OK");
-    egressConfigs.add(kj::mv(config.body));
+    sidecarConfigured(FULL_EGRESS_CONFIG, loc);
   }
 
   // The container's creation and start.
@@ -3389,12 +3387,19 @@ class FakeDocker {
   // loopback address the test can reach.
   static constexpr kj::StringPtr BRIDGE =
       R"({"IPAM":{"Config":[{"Gateway":"127.0.0.1","Subnet":"172.17.0.0/16"}]}})"_kj;
-  // What a start() tells the sidecar: the egress listener's port, the DNS allow-list and
-  // whether the container may reach the internet.
+  // What a start() tells the sidecar: the egress listener's port, the DNS allow-list, whether
+  // the container may reach the internet, the ports whose connections the sidecar inspects
+  // (none without egress mappings) and the version of the exchange.
   static constexpr kj::StringPtr FULL_EGRESS_CONFIG =
-      R"(\{"port":[1-9][0-9]*,"dns":\{"allowHostnames":\[\]\},"internet":\{"enabled":false\}\})"_kj;
-  // What a recovered sidecar is told: only the egress listener's port.
-  static constexpr kj::StringPtr PORT_ONLY_EGRESS_CONFIG = R"(\{"port":[1-9][0-9]*\})"_kj;
+      R"(\{"port":[1-9][0-9]*,"dns":\{"allowHostnames":\[\]\},"internet":\{"enabled":false\},)"
+      R"("inspection":\{"httpPorts":\[\],"httpsPorts":\[\]\},"protocolVersion":1\})"_kj;
+  // What a recovered sidecar is told: the same, but nothing has said yet whether the container
+  // may reach the internet.
+  static constexpr kj::StringPtr RECOVERED_EGRESS_CONFIG =
+      R"(\{"port":[1-9][0-9]*,"dns":\{"allowHostnames":\[\]\},)"
+      R"("inspection":\{"httpPorts":\[\],"httpsPorts":\[\]\},"protocolVersion":1\})"_kj;
+  // The sidecar's answer to an egress config it takes.
+  static constexpr kj::StringPtr EGRESS_ACKNOWLEDGEMENT = R"({"protocolVersion":1})"_kj;
 
  private:
   TestServer& test;
@@ -3615,9 +3620,40 @@ KJ_TEST("Server: a container Docker restarts is running, and gets its sidecar ba
   // server's egress listener.
   t.docker.sidecarInspected();
   t.docker.receive("GET /networks/bridge HTTP/1.1").respond("200 OK", FakeDocker::BRIDGE);
-  t.docker.sidecarConfigured(FakeDocker::PORT_ONLY_EGRESS_CONFIG);
+  t.docker.sidecarConfigured(FakeDocker::RECOVERED_EGRESS_CONFIG);
   t.expectResult("ok ok true");
   auto monitor = t.docker.monitored();
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a running container whose sidecar has another image is removed with it") {
+  FakeDockerTest t("running");
+  t.docker.actorStarts("running");
+  // The sidecar owns the container's network namespace, so it cannot be replaced underneath the
+  // container: both go, and the next start() makes them again.
+  t.docker.sidecarInspected("old-interceptor");
+  t.docker.containerRemoved();
+  t.docker.containerRemoved("-proxy");
+  t.expectResult("ok ok false");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a sidecar that does not acknowledge the egress protocol fails the start") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.sidecarStarts();
+  // A sidecar that takes the config without answering the protocol's version would hold back
+  // server-first connections. Each attempt fails, and the tenth's failure is the start's.
+  for (auto i: kj::zeroTo(10)) {
+    auto config = t.docker.receiveSidecar("PUT /egress HTTP/1.1");
+    config.expectBody(FakeDocker::FULL_EGRESS_CONFIG);
+    config.respond("200 OK", i % 2 == 0 ? "{}"_kj : R"({"protocolVersion":2})"_kj);
+    t.docker.expectClosed(config);
+    if (i < 9) t.test.wait(1);
+  }
+  t.docker.expectNoSidecarRequest("ten attempts are all a sidecar gets");
+  t.docker.receive("DELETE /containers/{name}\\?force=true HTTP/1.1").respond("404 Not Found");
+  t.expectResult("ok Error: Container failed to start");
   t.docker.expectNoRequest();
 }
 
