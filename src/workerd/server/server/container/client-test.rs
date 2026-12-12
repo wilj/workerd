@@ -135,3 +135,28 @@ fn labels_keep_their_first_order() {
         ]
     );
 }
+
+#[test]
+fn bridge_ipam_is_the_ipv4_entry() {
+    let network =
+        |json: &str| -> api::NetworkInspectResponse { serde_json::from_str(json).unwrap() };
+    let dual_stack = network(
+        r#"{"IPAM": {"Config": [
+          {"Subnet": "fd00:dead:beef::/48", "Gateway": "fd00:dead:beef::1"},
+          {"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}
+        ]}}"#,
+    );
+    let config = ipv4_ipam(dual_stack).unwrap();
+    assert_eq!(config.subnet, "172.17.0.0/16");
+    assert_eq!(config.gateway, "172.17.0.1");
+
+    let ipv4_only =
+        network(r#"{"IPAM": {"Config": [{"Subnet": "10.0.0.0/8", "Gateway": "10.0.0.1"}]}}"#);
+    assert_eq!(ipv4_ipam(ipv4_only).unwrap().gateway, "10.0.0.1");
+
+    let ipv6_only =
+        network(r#"{"IPAM": {"Config": [{"Subnet": "fd00::/64", "Gateway": "fd00::1"}]}}"#);
+    assert!(ipv4_ipam(ipv6_only).is_none());
+    assert!(ipv4_ipam(network(r#"{"IPAM": {"Config": null}}"#)).is_none());
+    assert!(ipv4_ipam(network("{}")).is_none());
+}

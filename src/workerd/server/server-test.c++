@@ -3313,18 +3313,18 @@ class FakeDocker {
   // Answers a start() that succeeds: the egress listener, a fresh sidecar, the egress config,
   // and the container.
   void start(kj::SourceLocation loc = {}) {
-    sidecarStarts(loc);
+    sidecarStarts(BRIDGE, loc);
     sidecarConfigured(FULL_EGRESS_CONFIG, loc);
     egressConfigUpdated(loc);
     containerStarts(loc);
   }
 
-  // The egress listener, then a fresh sidecar up to its inspection.
-  void sidecarStarts(kj::SourceLocation loc = {}) {
-    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", BRIDGE);
+  // The egress listener, then a fresh sidecar up to its inspection, on `bridge`.
+  void sidecarStarts(kj::StringPtr bridge = BRIDGE, kj::SourceLocation loc = {}) {
+    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", bridge);
     receive("DELETE /containers/{name}-proxy\\?force=true HTTP/1.1", loc).respond("404 Not Found");
-    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", BRIDGE);
-    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", BRIDGE);
+    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", bridge);
+    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", bridge);
     auto create = receive("POST /containers/create\\?name={name}-proxy HTTP/1.1", loc);
     create.respond("201 Created", R"({"Id":"sidecar"})");
     sidecarCreate = kj::mv(create.body);
@@ -3583,6 +3583,26 @@ KJ_TEST("Server: a container trusts its sidecar's CAs through a volume they shar
       t.docker.containerCreate.contains(kj::str(R"({"Type":"volume","Source":")", t.docker.name,
           R"(-proxy-certs","Target":"/etc/cloudflare/certs","ReadOnly":true})")),
       t.docker.containerCreate);
+  t.docker.monitored().respond("200 OK", R"({"StatusCode":0})");
+  t.expectResult("ok ok undefined");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a dual-stack bridge's IPv4 entry configures the egress listener and sidecar") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  // Docker may list the IPv6 entry first. The egress listener binds the IPv4 gateway (here the
+  // loopback address the test reaches), and the sidecar intercepts the IPv4 subnet.
+  t.docker.sidecarStarts(
+      R"({"IPAM":{"Config":[{"Gateway":"fd00:dead:beef::1","Subnet":"fd00:dead:beef::/48"},)"
+      R"({"Gateway":"127.0.0.1","Subnet":"172.17.0.0/16"}]}})"_kj);
+  t.docker.sidecarConfigured();
+  t.docker.egressConfigUpdated();
+  t.docker.containerStarts();
+  KJ_EXPECT(t.docker.sidecarCreate.contains(R"("--docker-gateway-cidr","172.17.0.0/16")"),
+      t.docker.sidecarCreate);
+  // The bridge has an IPv6 subnet, so the sidecar keeps IPv6.
+  KJ_EXPECT(!t.docker.sidecarCreate.contains("--disable-ipv6"), t.docker.sidecarCreate);
   t.docker.monitored().respond("200 OK", R"({"StatusCode":0})");
   t.expectResult("ok ok undefined");
   t.docker.expectNoRequest();

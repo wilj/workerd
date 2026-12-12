@@ -307,6 +307,17 @@ fn published_host_port(value: &Value) -> Result<Option<u16>> {
     }
 }
 
+/// The first IPv4 entry of a network's IPAM config. Its gateway and subnet configure the IPv4
+/// egress listener and iptables rules; Docker may list the IPv6 entry first on a dual-stack
+/// bridge.
+fn ipv4_ipam(network: api::NetworkInspectResponse) -> Option<api::IpamConfig> {
+    network
+        .ipam?
+        .config?
+        .into_iter()
+        .find(|config| !config.subnet.contains(':'))
+}
+
 /// The time a snapshot volume's label says it was created, in Unix seconds.
 fn snapshot_created_at(labels: Option<&Value>) -> Option<i64> {
     labels?
@@ -716,16 +727,12 @@ impl ContainerClient {
         }
     }
 
-    /// The bridge network's first IPAM gateway and subnet.
+    /// The bridge network's first IPv4 IPAM gateway and subnet.
     async fn bridge_ipam(&self) -> Result<api::IpamConfig> {
         let response = self.docker.get("/networks/bridge").await?;
         if response.status == 200 {
             let root: api::NetworkInspectResponse = response.json()?;
-            if let Some(config) = root
-                .ipam
-                .and_then(|ipam| ipam.config)
-                .and_then(|configs| configs.into_iter().next())
-            {
+            if let Some(config) = ipv4_ipam(root) {
                 return Ok(config);
             }
         }
