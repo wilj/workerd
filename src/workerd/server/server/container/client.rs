@@ -72,6 +72,7 @@ const SNAPSHOT_VOLUME_CREATED_AT_LABEL: &str = "dev.workerd.snapshot-created-at"
 /// Labels a container with its session, if there is one, so the session's supervisor can find
 /// it.
 const SESSION_LABEL: &str = "dev.workerd.session";
+const INTERNET_LABEL: &str = "dev.workerd.enable-internet";
 
 /// Images a Worker can name by alias, pulled on first use.
 const CONTAINER_IMAGE_ALIASES: [(&str, &str); 1] = [(
@@ -523,6 +524,7 @@ pub struct Inspected {
 struct InspectResponse {
     running: bool,
     image: String,
+    enable_internet: Option<bool>,
 }
 
 struct SidecarInspectResponse {
@@ -694,11 +696,25 @@ impl ContainerClient {
         // A restarting container (its restart policy) is still alive to the Worker: start()
         // refuses to start another and destroy() cleans it up.
         let running = status == "running" || status == "restarting";
-        let image = root
-            .config
-            .and_then(|config| config.image)
+        let config = root.config.unwrap_or_default();
+        let enable_internet = config
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(INTERNET_LABEL))
+            .map(|value| {
+                value
+                    .parse::<bool>()
+                    .map_err(|_| js_error("Container has an invalid enableInternet start setting"))
+            })
+            .transpose()?;
+        let image = config
+            .image
             .map_or_default(|image| image_alias(&image).to_owned());
-        Ok(Some(InspectResponse { running, image }))
+        Ok(Some(InspectResponse {
+            running,
+            image,
+            enable_internet,
+        }))
     }
 
     /// The sidecar's published ingress port and its image, if it is running.
@@ -887,6 +903,11 @@ impl ContainerClient {
             ..api::ContainerCreateRequest::default()
         };
         self.with_session_label(&mut request);
+        // The original start setting belongs to this container, including after workerd exits.
+        request.labels.get_or_insert_default().insert(
+            INTERNET_LABEL.to_owned(),
+            params.enable_internet.to_string(),
+        );
         let mut env = params.environment.clone().unwrap_or_default();
         env.extend(DEFAULT_ENV.iter().map(|&e| e.to_owned()));
         request.env = Some(env);
@@ -1415,10 +1436,8 @@ impl ContainerClient {
         self.pending_cleanup.clone().await;
         let _turn = self.turn().await;
 
-        let running = self
-            .inspect_container()
-            .await?
-            .is_some_and(|info| info.running);
+        let inspected = self.inspect_container().await?;
+        let running = inspected.as_ref().is_some_and(|info| info.running);
         self.started.set(running);
         if !running {
             self.labels.borrow_mut().clear();
@@ -1427,6 +1446,10 @@ impl ContainerClient {
         self.ingress_port.set(None);
 
         if running {
+            let enable_internet = inspected
+                .and_then(|info| info.enable_internet)
+                .ok_or_else(|| js_error("Running container has no enableInternet start setting"))?;
+            self.egress.internet.set(Some(enable_internet));
             // A container that outlived workerd keeps its sidecar: recover its ingress port and
             // point it at this listener.
             let Some(sidecar) = self.inspect_sidecar().await? else {

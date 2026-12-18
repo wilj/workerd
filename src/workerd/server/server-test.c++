@@ -3306,7 +3306,9 @@ class FakeDocker {
     if (status == nullptr) {
       request.respond("404 Not Found");
     } else {
-      request.respond("200 OK", kj::str(R"({"State":{"Status":")", status, R"("}})"));
+      request.respond("200 OK",
+          kj::str(R"({"State":{"Status":")", status,
+              R"("},"Config":{"Labels":{"dev.workerd.enable-internet":"false"}}})"));
     }
   }
 
@@ -3393,11 +3395,8 @@ class FakeDocker {
   static constexpr kj::StringPtr FULL_EGRESS_CONFIG =
       R"(\{"port":[1-9][0-9]*,"dns":\{"allowHostnames":\[\]\},"internet":\{"enabled":false\},)"
       R"("inspection":\{"httpPorts":\[\],"httpsPorts":\[\]\},"protocolVersion":1\})"_kj;
-  // What a recovered sidecar is told: the same, but nothing has said yet whether the container
-  // may reach the internet.
-  static constexpr kj::StringPtr RECOVERED_EGRESS_CONFIG =
-      R"(\{"port":[1-9][0-9]*,"dns":\{"allowHostnames":\[\]\},)"
-      R"("inspection":\{"httpPorts":\[\],"httpsPorts":\[\]\},"protocolVersion":1\})"_kj;
+  // A recovered sidecar receives the container's original start setting again.
+  static constexpr kj::StringPtr RECOVERED_EGRESS_CONFIG = FULL_EGRESS_CONFIG;
   // The sidecar's answer to an egress config it takes.
   static constexpr kj::StringPtr EGRESS_ACKNOWLEDGEMENT = R"({"protocolVersion":1})"_kj;
 

@@ -264,6 +264,7 @@ pub struct NetworkSettings {
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerConfig {
     pub image: Option<String>,
+    pub labels: Option<BTreeMap<String, String>>,
 }
 
 // =======================================================================================
